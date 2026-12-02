@@ -194,6 +194,46 @@ mkdir -p /builder/openwrt/files/etc
 echo 'options mt7915e wed_enable=Y' > /builder/openwrt/files/etc/modules.conf
 echo "✅ 已为 MT7986 5G  radio 开启 WED 硬件加速 (wed_enable=Y)"
 
+# 7.5 修正 luci-app-adguardhome-lite 的 auto_upstream CIDR 掩码 bug
+# 该插件在 dns_mode=passwall 自动探测上游时，从 LAN 口 IPv4 取地址却错误保留了 /24 掩码，
+# 再拼上 PassWall DNS 端口 11400 -> "192.168.100.1/24:11400"，AdGuardHome 启动即 crash loop。
+# 用独立脚本（带引号 heredoc，避免编译期展开 $）在每次开机把非法上游改成 127.0.0.1:11400。
+mkdir -p /builder/openwrt/files/etc
+cat << 'AGH_FIX' > /builder/openwrt/files/etc/agh_upstream_fix.sh
+#!/bin/sh
+# 修正 luci-app-adguardhome-lite auto_upstream 的 /24 掩码 bug
+LOG=/var/log/agh-upstream-fix.log
+log() { echo "[$(date '+%F %T')] $*" >> "$LOG"; }
+
+FIXED=0
+
+# 1) 修 UCI 根源：防止插件从 UCI 重新生成 yaml 时又写回错误值
+UP=$(uci get adguardhome_lite.main.auto_upstream 2>/dev/null)
+case "$UP" in
+    */*)
+        log "bad auto_upstream: $UP -> 127.0.0.1:11400"
+        uci set adguardhome_lite.main.auto_upstream='127.0.0.1:11400'
+        uci commit adguardhome_lite
+        FIXED=1
+        ;;
+esac
+
+# 2) 修当前生效的 yaml（只匹配 IP/掩码:端口 形式，避免误伤其它 CIDR 配置）
+if [ -f /etc/AdGuardHome.yaml ] && grep -qE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+:[0-9]+' /etc/AdGuardHome.yaml; then
+    sed -i 's#[0-9][0-9.]*/[0-9][0-9]*:11400#127.0.0.1:11400#g' /etc/AdGuardHome.yaml
+    log "yaml CIDR upstream fixed"
+    FIXED=1
+fi
+
+# 3) 只在确实改过东西时才重启服务，避免无谓重启
+if [ "$FIXED" = 1 ]; then
+    /etc/init.d/adguardhome restart >/dev/null 2>&1
+    log "adguardhome restarted"
+fi
+AGH_FIX
+chmod +x /builder/openwrt/files/etc/agh_upstream_fix.sh
+echo "✅ 已加入 AdGuardHome Lite auto_upstream 掩码修复钩子"
+
 # 8. 写入 SSH 登录欢迎横幅
 BUILD_TAG=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)
 cat << EOF > /builder/openwrt/files/etc/rc.local
@@ -208,6 +248,9 @@ uci set firewall.@defaults[0].flow_offloading_hw='0'
 uci set firewall.@defaults[0].mtu_fix='1'
 uci commit firewall
 /etc/init.d/firewall reload >/dev/null 2>&1
+
+# 【兜底】开机自动修正 AdGuardHome Lite auto_upstream 的 /24 掩码 bug（crash loop 元凶）
+[ -x /etc/agh_upstream_fix.sh ] && /etc/agh_upstream_fix.sh >/dev/null 2>&1
 
 if [ -x /etc/init.d/tailscale ]; then
     /etc/init.d/tailscale enabled || /etc/init.d/tailscale enable
