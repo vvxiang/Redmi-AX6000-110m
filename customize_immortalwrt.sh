@@ -226,9 +226,10 @@ if [ -f /etc/AdGuardHome.yaml ] && grep -qE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9
 fi
 
 # 3) 只在确实改过东西时才重启服务，避免无谓重启
+# 注意：lite 插件的 init 脚本名是 adguardhome_lite，不是 adguardhome
 if [ "$FIXED" = 1 ]; then
-    /etc/init.d/adguardhome restart >/dev/null 2>&1
-    log "adguardhome restarted"
+    /etc/init.d/adguardhome_lite restart >/dev/null 2>&1
+    log "adguardhome_lite restarted"
 fi
 AGH_FIX
 chmod +x /builder/openwrt/files/etc/agh_upstream_fix.sh
@@ -248,11 +249,12 @@ log() { echo "[$(date '+%F %T')] $*" >> "$LOG"; }
 # 已注入且配置仍在则跳过，尊重用户后续在面板里的增删
 [ -f "$MARK" ] && [ -s "$YAML" ] && exit 0
 
-# 等待核心安装并生成配置（最多 10 分钟，每 10 秒一次）
+# 等待核心安装并生成配置（最长 30 分钟，每 10 秒一次）
+# 核心通过 gh-proxy 在线下载，网络慢时可能十几分钟才落地，10 分钟窗口太短会竞态失败
 i=0
 while [ ! -s "$YAML" ]; do
     i=$((i + 1))
-    [ "$i" -gt 60 ] && { log "yaml not ready after 10min, abort"; exit 0; }
+    [ "$i" -gt 180 ] && { log "yaml not ready after 30min, abort"; exit 0; }
     sleep 10
 done
 log "yaml ready ($(wc -c < "$YAML") bytes)"
@@ -285,8 +287,8 @@ add_filter 'https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro
 add_filter 'https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/AWAvenue-Ads-Rule.txt' 'AWAvenue-Ads-Rule'
 
 touch "$MARK"
-/etc/init.d/adguardhome restart >/dev/null 2>&1
-log "done, adguardhome restarted"
+/etc/init.d/adguardhome_lite restart >/dev/null 2>&1
+log "done, adguardhome_lite restarted"
 AGH_FILTERS
 chmod +x /builder/openwrt/files/etc/agh_filters_inject.sh
 echo "✅ 已加入 AdGuardHome 过滤规则订阅预置脚本"
