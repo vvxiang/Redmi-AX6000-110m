@@ -236,88 +236,65 @@ chmod +x /builder/openwrt/files/etc/agh_upstream_fix.sh
 echo "✅ 已加入 AdGuardHome Lite auto_upstream 掩码修复钩子"
 
 # 7.6 预置 AdGuardHome DNS 拦截订阅地址（中文优化组合）
-# 规则需核心在线安装后由 AdGuardHome 自身订阅解析成缓存才生效，编译期只固化"订阅地址"。
-# 用开机后台守护等待配置生成后幂等注入 filters 段，避免被 lite 插件首次初始化覆盖。
+# 改用 AdGuardHome 官方 HTTP API（/control/filtering/add_url）添加规则：
+# 由核心自己写配置、自己下载解析，彻底避免直接改 yaml 的缩进/格式/并发问题。
+# add_url 服务端自带 URL 去重（已存在返回 400），天然幂等；且添加时核心会自动下载规则。
 cat << 'AGH_FILTERS' > /builder/openwrt/files/etc/agh_filters_inject.sh
 #!/bin/sh
-# 开机幂等注入 AdGuardHome DNS 阻止列表订阅（中文优化组合）
+# 开机通过 AdGuardHome API 幂等添加 DNS 阻止列表订阅（中文优化组合）
 LOG=/var/log/agh-filters-inject.log
-YAML=/etc/AdGuardHome.yaml
 MARK=/etc/.agh_filters_injected
 log() { echo "[$(date '+%F %T')] $*" >> "$LOG"; }
 
-# 已注入且配置仍在则跳过，尊重用户后续在面板里的增删
-[ -f "$MARK" ] && [ -s "$YAML" ] && exit 0
+[ -f "$MARK" ] && exit 0
 
-# 等待核心安装并生成配置（最长 30 分钟，每 10 秒一次）
-# 核心通过 gh-proxy 在线下载，网络慢时可能十几分钟才落地，10 分钟窗口太短会竞态失败
+# 从 UCI 读取面板端口和账号（用户可能改过，不写死）
+PORT=$(uci get adguardhome_lite.main.webport 2>/dev/null)
+[ -z "$PORT" ] && PORT=13800
+USER=$(uci get adguardhome_lite.main.adminuser 2>/dev/null)
+[ -z "$USER" ] && USER=admin
+PASS=$(uci get adguardhome_lite.main.adminpass 2>/dev/null)
+[ -z "$PASS" ] && PASS=admin123
+BASE="http://127.0.0.1:${PORT}/control/filtering"
+
+# 等待核心在线安装完成并启动、API 认证通过（最长 30 分钟，每 10 秒一次）
+# 核心经 gh-proxy 在线下载，网络慢时可能十几分钟才就绪
+# -f 让 401/5xx 返回非零，避免认证失败时误判为已就绪
 i=0
-while [ ! -s "$YAML" ]; do
+while ! curl -fsS -m 5 -u "$USER:$PASS" "$BASE/status" >/dev/null 2>&1; do
     i=$((i + 1))
-    [ "$i" -gt 180 ] && { log "yaml not ready after 30min, abort"; exit 0; }
+    [ "$i" -gt 180 ] && { log "API not ready/auth failed after 30min, abort"; exit 0; }
     sleep 10
 done
-log "yaml ready ($(wc -c < "$YAML") bytes)"
-
-# 没有 filters 段则先补一个空段
-if ! grep -q '^filters:' "$YAML"; then
-    printf '\nfilters:\n' >> "$YAML"
-    log "created filters section"
-fi
-
-# 检测 filters 段已有列表项的缩进量（AdGuardHome 自身生成的多为 2 空格，
-# 但用户可能已有自定义规则用别的缩进）。若段为空则默认 2 空格。
-# 之前硬编码顶格缩进，与用户已有的 2 空格缩进规则混用，导致
-# "yaml: line N: did not find expected key" 使核心拒绝加载配置。
-INDENT=$(awk '
-    /^filters:/ { in_f=1; next }
-    in_f && /^[ \t]*- / { match($0, /^[ \t]*/); print RLENGTH; exit }
-    in_f && /^[^ \t#]/ { exit }
-' "$YAML")
-[ -z "$INDENT" ] && INDENT=2
-PAD=$(awk -v n="$INDENT" 'BEGIN{ s=""; for(i=0;i<n;i++) s=s" "; print s }')
-PAD2=$(awk -v n="$((INDENT+2))" 'BEGIN{ s=""; for(i=0;i<n;i++) s=s" "; print s }')
-log "filters indent detected: ${INDENT} spaces"
+log "API ready on port $PORT"
 
 add_filter() {
     _url="$1"; _name="$2"
-    grep -qF "$_url" "$YAML" && { log "exists: $_name"; return 0; }
-    # 追加到 filters 段末尾（下一个顶层 key 之前），沿用检测到的缩进。
-    # filters: [] 空数组形态顺带规范化为 filters:。
-    awk -v u="$_url" -v n="$_name" -v p="$PAD" -v p2="$PAD2" '
-        /^filters:/ {
-            in_f=1
-            sub(/[ \t]*\[\][ \t]*$/, "")
-            print; next
-        }
-        in_f && /^[^ \t#]/ && !done {
-            print p "- enabled: true"
-            print p2 "url: " u
-            print p2 "name: " n
-            done=1; in_f=0
-        }
-        { print }
-        END {
-            if (in_f && !done) {
-                print p "- enabled: true"
-                print p2 "url: " u
-                print p2 "name: " n
-            }
-        }
-    ' "$YAML" > "${YAML}.tmp" && mv "${YAML}.tmp" "$YAML"
-    log "added: $_name"
+    # 先查已加载的规则，URL 已存在则跳过（不依赖错误文本，最稳）
+    _status=$(curl -sS -m 10 -u "$USER:$PASS" "$BASE/status" 2>/dev/null)
+    case "$_status" in
+        *"$_url"*) log "exists: $_name"; return 0 ;;
+    esac
+    _body=$(printf '{"name":"%s","url":"%s","whitelist":false}' "$_name" "$_url")
+    _resp=$(curl -sS -m 120 -u "$USER:$PASS" \
+        -H 'Content-Type: application/json' -X POST \
+        -d "$_body" "$BASE/add_url" 2>&1)
+    case "$_resp" in
+        *"url already exists"*) log "exists: $_name" ;;
+        *"error"*|*"Error"*)    log "failed: $_name -> $_resp" ;;
+        *)                      log "added: $_name" ;;
+    esac
 }
 
 add_filter 'https://anti-ad.net/easylist.txt' 'anti-AD'
 add_filter 'https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt' 'Hagezi-Pro'
-add_filter 'https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/AWAvenue-Ads-Rule.txt' 'AWAvenue-Ads-Rule'
+add_filter 'https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/AWAvenue-Ads-Rule.txt' 'AWAvenue-Ads-Rule'
 
 touch "$MARK"
-/etc/init.d/adguardhome_lite restart >/dev/null 2>&1
-log "done, adguardhome_lite restarted"
+log "done"
 AGH_FILTERS
 chmod +x /builder/openwrt/files/etc/agh_filters_inject.sh
-echo "✅ 已加入 AdGuardHome 过滤规则订阅预置脚本"
+echo "✅ 已加入 AdGuardHome 过滤规则订阅预置脚本（API 方式）"
 
 # 8. 编译期注入固件版本尾椎 + 写入 SSH 登录欢迎横幅
 # 时间戳优先取 workflow 统一生成的 BUILD_DATE，与固件文件名后缀保持一致；
