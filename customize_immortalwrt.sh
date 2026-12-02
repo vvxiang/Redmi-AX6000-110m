@@ -234,6 +234,63 @@ AGH_FIX
 chmod +x /builder/openwrt/files/etc/agh_upstream_fix.sh
 echo "✅ 已加入 AdGuardHome Lite auto_upstream 掩码修复钩子"
 
+# 7.6 预置 AdGuardHome DNS 拦截订阅地址（中文优化组合）
+# 规则需核心在线安装后由 AdGuardHome 自身订阅解析成缓存才生效，编译期只固化"订阅地址"。
+# 用开机后台守护等待配置生成后幂等注入 filters 段，避免被 lite 插件首次初始化覆盖。
+cat << 'AGH_FILTERS' > /builder/openwrt/files/etc/agh_filters_inject.sh
+#!/bin/sh
+# 开机幂等注入 AdGuardHome DNS 阻止列表订阅（中文优化组合）
+LOG=/var/log/agh-filters-inject.log
+YAML=/etc/AdGuardHome.yaml
+MARK=/etc/.agh_filters_injected
+log() { echo "[$(date '+%F %T')] $*" >> "$LOG"; }
+
+# 已注入且配置仍在则跳过，尊重用户后续在面板里的增删
+[ -f "$MARK" ] && [ -s "$YAML" ] && exit 0
+
+# 等待核心安装并生成配置（最多 10 分钟，每 10 秒一次）
+i=0
+while [ ! -s "$YAML" ]; do
+    i=$((i + 1))
+    [ "$i" -gt 60 ] && { log "yaml not ready after 10min, abort"; exit 0; }
+    sleep 10
+done
+log "yaml ready ($(wc -c < "$YAML") bytes)"
+
+# 没有 filters 段则先补一个空段
+if ! grep -q '^filters:' "$YAML"; then
+    printf '\nfilters:\n' >> "$YAML"
+    log "created filters section"
+fi
+
+add_filter() {
+    _url="$1"; _name="$2"
+    grep -qF "$_url" "$YAML" && { log "exists: $_name"; return 0; }
+    awk -v u="$_url" -v n="$_name" '
+        !done && /^filters:/ {
+            print
+            print "- enabled: true"
+            print "  url: " u
+            print "  name: " n
+            done=1
+            next
+        }
+        { print }
+    ' "$YAML" > "${YAML}.tmp" && mv "${YAML}.tmp" "$YAML"
+    log "added: $_name"
+}
+
+add_filter 'https://anti-ad.net/easylist.txt' 'anti-AD'
+add_filter 'https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt' 'Hagezi-Pro'
+add_filter 'https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/AWAvenue-Ads-Rule.txt' 'AWAvenue-Ads-Rule'
+
+touch "$MARK"
+/etc/init.d/adguardhome restart >/dev/null 2>&1
+log "done, adguardhome restarted"
+AGH_FILTERS
+chmod +x /builder/openwrt/files/etc/agh_filters_inject.sh
+echo "✅ 已加入 AdGuardHome 过滤规则订阅预置脚本"
+
 # 8. 写入 SSH 登录欢迎横幅
 BUILD_TAG=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)
 cat << EOF > /builder/openwrt/files/etc/rc.local
@@ -251,6 +308,11 @@ uci commit firewall
 
 # 【兜底】开机自动修正 AdGuardHome Lite auto_upstream 的 /24 掩码 bug（crash loop 元凶）
 [ -x /etc/agh_upstream_fix.sh ] && /etc/agh_upstream_fix.sh >/dev/null 2>&1
+
+# 【兜底】开机预置 AdGuardHome 过滤规则订阅（后台等待核心就绪，防重复）
+if [ -x /etc/agh_filters_inject.sh ] && ! pgrep -f agh_filters_inject >/dev/null 2>&1; then
+    nohup /etc/agh_filters_inject.sh >/dev/null 2>&1 &
+fi
 
 if [ -x /etc/init.d/tailscale ]; then
     /etc/init.d/tailscale enabled || /etc/init.d/tailscale enable
