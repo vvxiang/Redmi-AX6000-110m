@@ -235,66 +235,9 @@ AGH_FIX
 chmod +x /builder/openwrt/files/etc/agh_upstream_fix.sh
 echo "✅ 已加入 AdGuardHome Lite auto_upstream 掩码修复钩子"
 
-# 7.6 预置 AdGuardHome DNS 拦截订阅地址（中文优化组合）
-# 改用 AdGuardHome 官方 HTTP API（/control/filtering/add_url）添加规则：
-# 由核心自己写配置、自己下载解析，彻底避免直接改 yaml 的缩进/格式/并发问题。
-# add_url 服务端自带 URL 去重（已存在返回 400），天然幂等；且添加时核心会自动下载规则。
-cat << 'AGH_FILTERS' > /builder/openwrt/files/etc/agh_filters_inject.sh
-#!/bin/sh
-# 开机通过 AdGuardHome API 幂等添加 DNS 阻止列表订阅（中文优化组合）
-LOG=/var/log/agh-filters-inject.log
-MARK=/etc/.agh_filters_injected
-log() { echo "[$(date '+%F %T')] $*" >> "$LOG"; }
-
-[ -f "$MARK" ] && exit 0
-
-# 从 UCI 读取面板端口和账号（用户可能改过，不写死）
-PORT=$(uci get adguardhome_lite.main.webport 2>/dev/null)
-[ -z "$PORT" ] && PORT=13800
-USER=$(uci get adguardhome_lite.main.adminuser 2>/dev/null)
-[ -z "$USER" ] && USER=admin
-PASS=$(uci get adguardhome_lite.main.adminpass 2>/dev/null)
-[ -z "$PASS" ] && PASS=admin123
-BASE="http://127.0.0.1:${PORT}/control/filtering"
-
-# 等待核心在线安装完成并启动、API 认证通过（最长 30 分钟，每 10 秒一次）
-# 核心经 gh-proxy 在线下载，网络慢时可能十几分钟才就绪
-# -f 让 401/5xx 返回非零，避免认证失败时误判为已就绪
-i=0
-while ! curl -fsS -m 5 -u "$USER:$PASS" "$BASE/status" >/dev/null 2>&1; do
-    i=$((i + 1))
-    [ "$i" -gt 180 ] && { log "API not ready/auth failed after 30min, abort"; exit 0; }
-    sleep 10
-done
-log "API ready on port $PORT"
-
-add_filter() {
-    _url="$1"; _name="$2"
-    # 先查已加载的规则，URL 已存在则跳过（不依赖错误文本，最稳）
-    _status=$(curl -sS -m 10 -u "$USER:$PASS" "$BASE/status" 2>/dev/null)
-    case "$_status" in
-        *"$_url"*) log "exists: $_name"; return 0 ;;
-    esac
-    _body=$(printf '{"name":"%s","url":"%s","whitelist":false}' "$_name" "$_url")
-    _resp=$(curl -sS -m 120 -u "$USER:$PASS" \
-        -H 'Content-Type: application/json' -X POST \
-        -d "$_body" "$BASE/add_url" 2>&1)
-    case "$_resp" in
-        *"url already exists"*) log "exists: $_name" ;;
-        *"error"*|*"Error"*)    log "failed: $_name -> $_resp" ;;
-        *)                      log "added: $_name" ;;
-    esac
-}
-
-add_filter 'https://anti-ad.net/easylist.txt' 'anti-AD'
-add_filter 'https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt' 'Hagezi-Pro'
-add_filter 'https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/AWAvenue-Ads-Rule.txt' 'AWAvenue-Ads-Rule'
-
-touch "$MARK"
-log "done"
-AGH_FILTERS
-chmod +x /builder/openwrt/files/etc/agh_filters_inject.sh
-echo "✅ 已加入 AdGuardHome 过滤规则订阅预置脚本（API 方式）"
+# 过滤规则订阅改为用户在 AdGuardHome 面板手动添加，固件不再预置/自动注入。
+# （曾尝试 yaml 注入与 API 注入两种方式，均因 lite 插件在线装核心的时序与
+#   yaml 格式细节产生各种问题，已移除；保留下面的 auto_upstream 崩溃修复。）
 
 # 8. 编译期注入固件版本尾椎 + 写入 SSH 登录欢迎横幅
 # 时间戳优先取 workflow 统一生成的 BUILD_DATE，与固件文件名后缀保持一致；
@@ -337,11 +280,6 @@ uci commit firewall
 
 # 【兜底】开机自动修正 AdGuardHome Lite auto_upstream 的 /24 掩码 bug（crash loop 元凶）
 [ -x /etc/agh_upstream_fix.sh ] && /etc/agh_upstream_fix.sh >/dev/null 2>&1
-
-# 【兜底】开机预置 AdGuardHome 过滤规则订阅（后台等待核心就绪，防重复）
-if [ -x /etc/agh_filters_inject.sh ] && ! pgrep -f agh_filters_inject >/dev/null 2>&1; then
-    nohup /etc/agh_filters_inject.sh >/dev/null 2>&1 &
-fi
 
 if [ -x /etc/init.d/tailscale ]; then
     /etc/init.d/tailscale enabled || /etc/init.d/tailscale enable
