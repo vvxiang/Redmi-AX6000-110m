@@ -215,6 +215,13 @@ jobs:
         PASSWALL_CONF_B64: ${{ secrets.PASSWALL_CONF_B64 }}
         CONFIG_FILE: 'ax6000_immortalwrt_110m_compact.config'
       run: |
+        # 0. 统一生成北京时间时间戳（YYYYMMDD-HHMM），固件内版本号尾椎与固件文件名共用，
+        #    保证「LuCI 状态页看到的版本」和「烧录文件名」一一对应。
+        BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)
+        export BUILD_DATE
+        echo "BUILD_DATE=${BUILD_DATE}" >> $GITHUB_ENV
+        echo "🕐 本次编译时间戳: ${BUILD_DATE}"
+
         # 1. 复制自定义配置文件到 OpenWrt 编译目录
         [ -e "$CONFIG_FILE" ] && cp "$CONFIG_FILE" /builder/openwrt/.config
         
@@ -289,9 +296,10 @@ jobs:
         # 创建独立的固件输出提取目录
         mkdir -p /builder/output
         
-        # 1. 生成北京时间时间戳（格式：YYYYMMDD-HHMM，例如 20261119-1519）并写入全局环境变量
-        BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)
-        echo "BUILD_DATE=${BUILD_DATE}" >> $GITHUB_ENV
+        # 1. 复用第 10 步已生成的时间戳（与固件内版本号尾椎完全一致，
+        #    不在此处重新 date，避免跨分钟后文件名与状态页版本对不上）
+        BUILD_DATE="${BUILD_DATE:-$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)}"
+        echo "本次固件命名时间戳: ${BUILD_DATE}"
         
         # 2. 遍历提取生成的 Redmi AX6000 110M 布局 sysupgrade 升级固件，并在文件名末尾追加时间戳后缀
         for file in /builder/openwrt/bin/targets/mediatek/filogic/*redmi-router-ax6000-110m-squashfs-sysupgrade.bin; do

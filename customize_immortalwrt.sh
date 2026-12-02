@@ -291,12 +291,36 @@ AGH_FILTERS
 chmod +x /builder/openwrt/files/etc/agh_filters_inject.sh
 echo "✅ 已加入 AdGuardHome 过滤规则订阅预置脚本"
 
-# 8. 写入 SSH 登录欢迎横幅
-BUILD_TAG=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)
+# 8. 编译期注入固件版本尾椎 + 写入 SSH 登录欢迎横幅
+# 时间戳优先取 workflow 统一生成的 BUILD_DATE，与固件文件名后缀保持一致；
+# 单独编译时取本机北京时间。格式 YYYYMMDD-HHMM，如 20261202-1250。
+BUILD_TAG="${BUILD_DATE:-$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)}"
+
+# 8.1 在官方 base-files 模板里把尾椎拼到 %C（REVISION）后面。
+# VERSION_SED_SCRIPT 编译时会把 %C 替换成 REVISION，最终得到：
+#   OPENWRT_RELEASE="ImmortalWrt 25.12-SNAPSHOT r38363-b1088b5661-20261202-1250"
+#   DISTRIB_DESCRIPTION='ImmortalWrt 25.12-SNAPSHOT r38363-b1088b5661-20261202-1250'
+# 这样 LuCI「状态 → 概览」的固件版本一眼可辨，且写死在只读分区，保留配置升级也不会丢。
+# 只改 %C 出现的两处（OPENWRT_RELEASE / DISTRIB_DESCRIPTION），不动 PRETTY_NAME 与 BUILD_ID。
+OSREL_TMPL=/builder/openwrt/package/base-files/files/usr/lib/os-release
+OWRTREL_TMPL=/builder/openwrt/package/base-files/files/etc/openwrt_release
+if [ -f "$OSREL_TMPL" ]; then
+    sed -i "s/%C\"$/%C-${BUILD_TAG}\"/" "$OSREL_TMPL"
+    echo "✅ os-release 模板已注入版本尾椎: -${BUILD_TAG}"
+else
+    echo "⚠️ 未找到 $OSREL_TMPL，跳过 os-release 版本注入"
+fi
+if [ -f "$OWRTREL_TMPL" ]; then
+    sed -i "s/%C'$/%C-${BUILD_TAG}'/" "$OWRTREL_TMPL"
+    echo "✅ openwrt_release 模板已注入版本尾椎: -${BUILD_TAG}"
+else
+    echo "⚠️ 未找到 $OWRTREL_TMPL，跳过 openwrt_release 版本注入"
+fi
+
 cat << EOF > /builder/openwrt/files/etc/rc.local
 #!/bin/sh
-sed -i "s/PRETTY_NAME=.*/PRETTY_NAME=\"ImmortalWrt 25.12 (AX6000-110M-${BUILD_TAG})\"/g" /usr/lib/os-release
-sed -i "s/DISTRIB_DESCRIPTION=.*/DISTRIB_DESCRIPTION='ImmortalWrt 25.12 (AX6000-110M-${BUILD_TAG})'/g" /etc/openwrt_release
+# 版本号已在编译期写入只读分区（见 os-release / openwrt_release 模板），
+# 这里不再用 sed 覆盖，避免把原始 REVISION 冲掉。
 
 # 【兜底】uci-defaults 只在首次开机执行，保留配置升级时不会重跑。
 # 这里每次开机强制对齐关键加速/MTU 配置，确保重新编译刷机后一定生效。
