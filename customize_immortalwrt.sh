@@ -259,33 +259,51 @@ while [ ! -s "$YAML" ]; do
 done
 log "yaml ready ($(wc -c < "$YAML") bytes)"
 
-# 关键：AdGuardHome 新装默认写的是 "filters: []"（空数组），直接在其后追加
-# "- enabled: true" 列表项会导致 YAML 语法错误 "did not find expected key"。
-# 先把空数组写法规范化为 "filters:"，再追加列表项才合法。
-if grep -q '^filters:[[:space:]]*\[\][[:space:]]*$' "$YAML"; then
-    sed -i 's/^filters:[[:space:]]*\[\][[:space:]]*$/filters:/' "$YAML"
-    log "normalized empty filters array (filters: [] -> filters:)"
-fi
-
 # 没有 filters 段则先补一个空段
 if ! grep -q '^filters:' "$YAML"; then
     printf '\nfilters:\n' >> "$YAML"
     log "created filters section"
 fi
 
+# 检测 filters 段已有列表项的缩进量（AdGuardHome 自身生成的多为 2 空格，
+# 但用户可能已有自定义规则用别的缩进）。若段为空则默认 2 空格。
+# 之前硬编码顶格缩进，与用户已有的 2 空格缩进规则混用，导致
+# "yaml: line N: did not find expected key" 使核心拒绝加载配置。
+INDENT=$(awk '
+    /^filters:/ { in_f=1; next }
+    in_f && /^[ \t]*- / { match($0, /^[ \t]*/); print RLENGTH; exit }
+    in_f && /^[^ \t#]/ { exit }
+' "$YAML")
+[ -z "$INDENT" ] && INDENT=2
+PAD=$(awk -v n="$INDENT" 'BEGIN{ s=""; for(i=0;i<n;i++) s=s" "; print s }')
+PAD2=$(awk -v n="$((INDENT+2))" 'BEGIN{ s=""; for(i=0;i<n;i++) s=s" "; print s }')
+log "filters indent detected: ${INDENT} spaces"
+
 add_filter() {
     _url="$1"; _name="$2"
     grep -qF "$_url" "$YAML" && { log "exists: $_name"; return 0; }
-    awk -v u="$_url" -v n="$_name" '
-        !done && /^filters:/ {
-            print
-            print "- enabled: true"
-            print "  url: " u
-            print "  name: " n
-            done=1
-            next
+    # 追加到 filters 段末尾（下一个顶层 key 之前），沿用检测到的缩进。
+    # filters: [] 空数组形态顺带规范化为 filters:。
+    awk -v u="$_url" -v n="$_name" -v p="$PAD" -v p2="$PAD2" '
+        /^filters:/ {
+            in_f=1
+            sub(/[ \t]*\[\][ \t]*$/, "")
+            print; next
+        }
+        in_f && /^[^ \t#]/ && !done {
+            print p "- enabled: true"
+            print p2 "url: " u
+            print p2 "name: " n
+            done=1; in_f=0
         }
         { print }
+        END {
+            if (in_f && !done) {
+                print p "- enabled: true"
+                print p2 "url: " u
+                print p2 "name: " n
+            }
+        }
     ' "$YAML" > "${YAML}.tmp" && mv "${YAML}.tmp" "$YAML"
     log "added: $_name"
 }
