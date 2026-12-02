@@ -259,6 +259,14 @@ while [ ! -s "$YAML" ]; do
 done
 log "yaml ready ($(wc -c < "$YAML") bytes)"
 
+# 关键：AdGuardHome 新装默认写的是 "filters: []"（空数组），直接在其后追加
+# "- enabled: true" 列表项会导致 YAML 语法错误 "did not find expected key"。
+# 先把空数组写法规范化为 "filters:"，再追加列表项才合法。
+if grep -q '^filters:[[:space:]]*\[\][[:space:]]*$' "$YAML"; then
+    sed -i 's/^filters:[[:space:]]*\[\][[:space:]]*$/filters:/' "$YAML"
+    log "normalized empty filters array (filters: [] -> filters:)"
+fi
+
 # 没有 filters 段则先补一个空段
 if ! grep -q '^filters:' "$YAML"; then
     printf '\nfilters:\n' >> "$YAML"
