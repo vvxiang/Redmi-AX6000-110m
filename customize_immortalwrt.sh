@@ -38,7 +38,8 @@ uci set wireless.radio1.country='CN'
 uci set wireless.default_radio1.ssid='MT7986_AX6000_5G'
 uci set wireless.default_radio1.encryption='psk2+ccmp'
 uci set wireless.radio1.htmode='HE160'
-uci set wireless.radio1.channel='36'
+# 统一使用 149 信道（用户习惯的非 DFS 160MHz 起始信道，避免雷达检测导致的降速/断连）
+uci set wireless.radio1.channel='149'
 
 # 2.3 防火墙安全与千兆硬件加速优化
 # 【修复】匿名 section 必须写成 @defaults[0]，原代码 @defaults 缺少索引会导致 uci set 失败，
@@ -280,6 +281,19 @@ uci commit firewall
 
 # 【兜底】开机自动修正 AdGuardHome Lite auto_upstream 的 /24 掩码 bug（crash loop 元凶）
 [ -x /etc/agh_upstream_fix.sh ] && /etc/agh_upstream_fix.sh >/dev/null 2>&1
+
+# 【优化】系统日志缓冲设为 128KB（默认 64KB），避免排查问题时关键信息被冲掉
+uci set system.@system[0].log_size='128'
+uci commit system
+
+# 【优化】每 3 天清理 /tmp 下超过 2 天的旧日志，防止内存盘被插件日志撑满。
+# 用标记行防重复；使用 xargs 规避反斜杠转义问题。
+mkdir -p /etc/crontabs
+if ! grep -q 'tmp-log-cleanup' /etc/crontabs/root 2>/dev/null; then
+    echo "0 4 */3 * * find /tmp -name '*.log' -type f -mtime +2 | xargs -r rm -f # tmp-log-cleanup" >> /etc/crontabs/root
+fi
+/etc/init.d/cron enable >/dev/null 2>&1
+/etc/init.d/cron restart >/dev/null 2>&1
 
 if [ -x /etc/init.d/tailscale ]; then
     /etc/init.d/tailscale enabled || /etc/init.d/tailscale enable
