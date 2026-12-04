@@ -38,8 +38,8 @@ uci set wireless.radio1.country='CN'
 uci set wireless.default_radio1.ssid='MT7986_AX6000_5G'
 uci set wireless.default_radio1.encryption='psk2+ccmp'
 uci set wireless.radio1.htmode='HE160'
-# 统一使用 149 信道（用户习惯的非 DFS 160MHz 起始信道，避免雷达检测导致的降速/断连）
-uci set wireless.radio1.channel='149'
+# CN 区域 HE160 使用 36 信道（149 在 HE160 下 radio 起不来，5G 直接消失）
+uci set wireless.radio1.channel='36'
 
 # 2.3 防火墙安全与千兆硬件加速优化
 # 【修复】匿名 section 必须写成 @defaults[0]，原代码 @defaults 缺少索引会导致 uci set 失败，
@@ -74,6 +74,11 @@ uci set network.lan.ipv6='0'
 uci set network.lan.delegate='0'
 uci delete dhcp.lan.ra 2>/dev/null
 uci delete dhcp.lan.dhcpv6 2>/dev/null
+
+# 2.3.1 ttyd 监听 0.0.0.0：默认只绑 br-lan 的 192.168.100.1，Tailscale 100.x 段访问会被拒绝
+# 删掉 interface 后 ttyd 监听所有地址，LAN 与 Tailscale 均可访问
+uci delete ttyd.@ttyd[0].interface 2>/dev/null
+uci commit ttyd
 
 uci commit network
 uci commit dhcp
