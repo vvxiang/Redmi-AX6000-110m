@@ -66,6 +66,10 @@ for z in $(uci show firewall 2>/dev/null | sed -n 's/^\(firewall\.@zone\[[0-9]*\
     fi
 done
 
+# 2.3.1 DNS 透明劫持：首次开机调用独立脚本（脚本内容见下方编译期 7.7 节）
+# 规则本体放在 /etc/dns_intercept_setup.sh，rc.local 每次开机也会调用，脚本内部先删后建，幂等不堆积。
+/etc/dns_intercept_setup.sh >/dev/null 2>&1
+
 # 彻底清理 WAN/LAN 接口上的 IPv6 配置与 ULA 局域网 IPv6 前缀
 uci delete network.wan6 2>/dev/null
 uci delete network.globals.ula_prefix 2>/dev/null
@@ -87,6 +91,13 @@ uci commit firewall
 # 2.4 调大系统最大连接数、开启 BBR 拥塞控制，并从内核运行时彻底禁用 IPv6
 cat << 'SYSCTL' >> /etc/sysctl.conf
 net.netfilter.nf_conntrack_max=65536
+# conntrack 超时调优：缩短空闲表项回收，避免 PassWall 多连接场景表项堆积
+# established=7200s 远大于常见长连接空闲间隔，不会误断 SSH/Tailscale
+net.netfilter.nf_conntrack_tcp_timeout_established=7200
+net.netfilter.nf_conntrack_tcp_timeout_syn_sent=60
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait=60
+net.netfilter.nf_conntrack_udp_timeout=120
+net.netfilter.nf_conntrack_udp_timeout_stream=300
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 net.ipv4.ip_forward=1
@@ -241,6 +252,44 @@ AGH_FIX
 chmod +x /builder/openwrt/files/etc/agh_upstream_fix.sh
 echo "✅ 已加入 AdGuardHome Lite auto_upstream 掩码修复钩子"
 
+# 7.7 DNS 透明劫持脚本（幂等：先删后建，rc.local 每次开机可安全重复调用）
+# 把 LAN 客户端发往公网 DNS 的 53 查询重定向到本机 AdGuardHome，防止客户端自设 DNS/App 内置 DNS 绕过过滤。
+mkdir -p /builder/openwrt/files/etc
+cat << 'DNS_INTERCEPT' > /builder/openwrt/files/etc/dns_intercept_setup.sh
+#!/bin/sh
+# DNS 透明劫持（幂等）：客户端 53 -> 本机 AGH；853(DoT) -> DROP 强制回落明文。
+LOG=/var/log/dns-intercept.log
+log() { echo "[$(date '+%F %T')] $*" >> "$LOG"; }
+
+# 先删后建，避免 add_list 在重复调用时累积出多条 proto
+uci -q delete firewall.dns_intercept
+uci -q delete firewall.dns_dot_drop
+
+# 53 TCP/UDP 劫持到本机（不指定 dest_ip，fw4 自增 DNAT 到网关地址）
+uci set firewall.dns_intercept='redirect'
+uci set firewall.dns_intercept.name='DNS-Intercept-53'
+uci set firewall.dns_intercept.target='DNAT'
+uci set firewall.dns_intercept.src='lan'
+uci set firewall.dns_intercept.src_dport='53'
+uci set firewall.dns_intercept.dest_port='53'
+uci add_list firewall.dns_intercept.proto='tcp'
+uci add_list firewall.dns_intercept.proto='udp'
+
+# 853/tcp DoT：劫持到明文会 TLS 握手失败，直接 DROP 让客户端回落到 53。
+# 注意：Android「私人 DNS=指定主机名」会因此断网，需在客户端改回「自动」。
+uci set firewall.dns_dot_drop='rule'
+uci set firewall.dns_dot_drop.name='Block-DoT-853'
+uci set firewall.dns_dot_drop.src='lan'
+uci set firewall.dns_dot_drop.dest_port='853'
+uci set firewall.dns_dot_drop.proto='tcp'
+uci set firewall.dns_dot_drop.target='DROP'
+
+uci commit firewall
+log "dns intercept rules (re)applied"
+DNS_INTERCEPT
+chmod +x /builder/openwrt/files/etc/dns_intercept_setup.sh
+echo "✅ 已加入 DNS 透明劫持脚本（53→本机AGH, 853→DROP）"
+
 # 过滤规则订阅改为用户在 AdGuardHome 面板手动添加，固件不再预置/自动注入。
 # （曾尝试 yaml 注入与 API 注入两种方式，均因 lite 插件在线装核心的时序与
 #   yaml 格式细节产生各种问题，已移除；保留下面的 auto_upstream 崩溃修复。）
@@ -286,6 +335,9 @@ uci commit firewall
 
 # 【兜底】开机自动修正 AdGuardHome Lite auto_upstream 的 /24 掩码 bug（crash loop 元凶）
 [ -x /etc/agh_upstream_fix.sh ] && /etc/agh_upstream_fix.sh >/dev/null 2>&1
+
+# 【兜底】DNS 透明劫持规则（保留配置升级时 uci-defaults 不重跑，靠这里每次开机重建）
+[ -x /etc/dns_intercept_setup.sh ] && /etc/dns_intercept_setup.sh >/dev/null 2>&1
 
 # 【优化】系统日志缓冲设为 128KB（默认 64KB），避免排查问题时关键信息被冲掉
 uci set system.@system[0].log_size='128'
